@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""편한가계부 백업 → NAS 보관 → 구글 시트(월별흐름·배당내역·계좌목록 G열) 자동 반영.
+"""편한가계부 백업 → NAS 보관 → 구글 시트(월별흐름·배당내역·계좌목록 G열) + 가족 자산 포털 자동 반영.
 
 시놀로지 작업 스케줄러에서 하루 한 번 실행한다(nas/README.md 참고).
 표준 라이브러리만 사용(파이썬 3.8 이상). 설정은 같은 폴더의 config.json.
@@ -8,7 +8,7 @@
   python3 ledger_sync.py --dry-run  # 변환·검사만 하고 시트는 안 바꿈
   python3 ledger_sync.py --force    # 같은 백업이어도 다시 반영(줄 수 감소 안전장치도 통과)
 """
-import collections, datetime, glob, hashlib, json, os, shutil, sqlite3, sys, tempfile, time, urllib.request, zipfile
+import collections, datetime, glob, hashlib, json, os, shutil, sqlite3, sys, tempfile, time, urllib.error, urllib.request, zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG = json.load(open(os.path.join(HERE, "config.json"), encoding="utf-8"))
@@ -162,15 +162,17 @@ def convert(c, cutoff):
         elif t == "1" and src in META_BY:
             add(src, d, "납입", -krw, -(krw if META_BY[src][3] == "KRW" else nat))
 
-    sheet_flows, balances = [], collections.defaultdict(float)
+    sheet_flows, all_flows, balances = [], [], collections.defaultdict(float)
     for (mo, acct, kind), (k, n) in sorted(flows.items()):
         balances[acct] += n  # 가계부 잔액(현지 통화) = 그 계좌 모든 흐름의 합
+        if round(k) != 0 or abs(n) >= 0.005:
+            all_flows.append({"month": mo, "account": acct, "kind": kind, "krw": round(k), "native": round(n, 2)})
         if META_BY[acct][3] == "VND" or round(k) == 0:
             continue
         sheet_flows.append({"month": mo, "account": acct, "kind": kind, "krw": round(k)})
     divs.sort(key=lambda x: (x["date"], x["account"], x["krw"]))
     bal = {a: round(v, 2) for a, v in balances.items() if META_BY[a][3] != "VND"}
-    return sheet_flows, divs, bal
+    return sheet_flows, divs, bal, all_flows
 
 
 def post(payload):
@@ -179,6 +181,23 @@ def post(payload):
     # Apps Script 는 302 로 결과 주소를 돌려준다. urllib 이 GET 으로 따라가며 결과를 받는다.
     with urllib.request.urlopen(req, timeout=300) as r:
         return json.loads(r.read().decode("utf-8"))
+
+
+def post_portal(payload):
+    """가족 자산 포털(Vercel) /api/ledger/sync 로 보낸다. 실패해도 응답 본문의 사유를 돌려준다."""
+    url = CFG["portal_url"].rstrip("/") + "/api/ledger/sync"
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST", headers={
+        "Content-Type": "application/json", "Authorization": "Bearer " + CFG["portal_secret"],
+        "User-Agent": "ledger_sync/1.0 (Synology)"})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read().decode("utf-8"))
+        except Exception:
+            return {"ok": False, "error": "HTTP %s" % e.code}
 
 
 def archive(src, digest):
@@ -198,45 +217,76 @@ def archive(src, digest):
     return dst
 
 
+def targets():
+    """반영할 곳: 설정에 값이 있는 곳만. 각자 따로 '마지막으로 반영한 백업'을 기억한다."""
+    t = []
+    if CFG.get("webapp_url") and CFG.get("api_key") and CFG.get("sheet_enabled", True):
+        t.append("sheet")
+    if CFG.get("portal_url") and CFG.get("portal_secret"):
+        t.append("portal")
+    return t
+
+
 def main():
     dry = "--dry-run" in sys.argv
     force = "--force" in sys.argv
+    only = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--only=")), None)  # --only=portal / --only=sheet
     src = latest_backup()
     if not src:
         log("백업 파일 없음: " + SRC_DIR)
         return 1
     digest = sha256(src)
     state = json.load(open(STATE, encoding="utf-8")) if os.path.exists(STATE) else {}
-    if not force and not dry and state.get("sha256") == digest:
+    if "sha256" in state and "sha_sheet" not in state:  # 예전 상태 파일: 시트에만 반영하던 시절
+        state["sha_sheet"] = state["sha256"]
+    todo = [t for t in targets() if (not only or t == only) and (force or dry or state.get("sha_" + t) != digest)]
+    if not targets():
+        log("설정 오류: config.json 에 webapp_url/api_key 또는 portal_url/portal_secret 이 필요합니다")
+        return 1
+    if not todo:
         log("변경 없음 (%s)" % os.path.basename(src))
         return 0
     tmpdir = tempfile.mkdtemp(prefix="mm_")
     try:
         c = open_db(src, tmpdir)
         cutoff = datetime.date.today().isoformat()
-        flows, divs, bal = convert(c, cutoff)
+        flows, divs, bal, all_flows = convert(c, cutoff)
         c.close()
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
-    log("변환: %s → 월별흐름 %d줄, 배당 %d건, 계좌 %d개" % (os.path.basename(src), len(flows), len(divs), len(bal)))
+    log("변환: %s → 월별흐름 %d줄(포털 %d줄), 배당 %d건, 계좌 %d개 → %s" % (
+        os.path.basename(src), len(flows), len(all_flows), len(divs), len(bal), ", ".join(todo)))
     if dry:
         out = os.path.join(HERE, "last_payload.json")
-        json.dump({"flows": flows, "divs": divs, "balances": bal}, open(out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-        log("--dry-run: 시트는 바꾸지 않음. 변환 결과 → " + out)
+        json.dump({"flows": flows, "portal_flows": all_flows, "divs": divs, "balances": bal}, open(out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        log("--dry-run: 시트·포털은 바꾸지 않음. 변환 결과 → " + out)
         return 0
     kept = archive(src, digest)
-    res = post({"key": CFG["api_key"], "action": "ledger_sync", "flows": flows, "divs": divs, "balances": bal,
-                "source": os.path.basename(src), "cutoff": cutoff, "force": force})
-    if not res.get("ok"):
-        log("시트 반영 실패: %s %s" % (res.get("error"), res.get("message", "")))
-        return 2
-    state.update({"sha256": digest, "file": os.path.basename(src), "archived": kept,
-                  "synced_at": datetime.datetime.now().isoformat(timespec="seconds"), "result": res})
+    state.update({"file": os.path.basename(src), "archived": kept})
+    failed = 0
+    for t in todo:
+        try:
+            if t == "sheet":
+                res = post({"key": CFG["api_key"], "action": "ledger_sync", "flows": flows, "divs": divs, "balances": bal,
+                            "source": os.path.basename(src), "cutoff": cutoff, "force": force})
+            else:
+                res = post_portal({"source": os.path.basename(src), "cutoff": cutoff, "force": force,
+                                   "flows": all_flows, "divs": divs})
+        except Exception as e:
+            res = {"ok": False, "error": repr(e)}
+        name = "시트" if t == "sheet" else "포털"
+        if not res.get("ok"):
+            log("%s 반영 실패: %s %s" % (name, res.get("error"), res.get("message", "")))
+            failed += 1
+            continue
+        state.update({"sha_" + t: digest, "synced_%s_at" % t: datetime.datetime.now().isoformat(timespec="seconds"), "result_" + t: res})
+        log("%s 반영 완료: 흐름 %s, 배당 %s(새 %s)%s%s" % (
+            name, res.get("flows"), res.get("divs"), res.get("new_divs"),
+            (", 잔액 %s개" % res["balances"]) if res.get("balances") is not None else "",
+            (", 없는 계좌: " + ", ".join(res["missing_accounts"])) if res.get("missing_accounts") else ""))
+    state.pop("sha256", None)
     json.dump(state, open(STATE, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-    log("시트 반영 완료: 흐름 %s, 배당 %s(새 %s), 잔액 %s개%s" % (
-        res.get("flows"), res.get("divs"), res.get("new_divs"), res.get("balances"),
-        (", 시트에 없는 계좌: " + ", ".join(res["missing_accounts"])) if res.get("missing_accounts") else ""))
-    return 0
+    return 2 if failed else 0
 
 
 if __name__ == "__main__":

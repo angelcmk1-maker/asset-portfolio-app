@@ -3,6 +3,9 @@
   "archive_dir": "/volume1/backup/MoneyManager_archive",
   "webapp_url": "https://script.google.com/macros/s/여기에_웹앱_ID/exec",
   "api_key": "Apps Script setup 실행 로그의 API 키",
+  "sheet_enabled": true,
+  "portal_url": "https://family-asset-portal.vercel.app",
+  "portal_secret": "Vercel 환경 변수 LEDGER_SYNC_SECRET 과 같은 값",
   "keep_daily": 60,
   "min_age_minutes": 10
 }

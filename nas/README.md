@@ -1,14 +1,25 @@
 # NAS 가계부 자동 반영 (시놀로지 DS220+)
 
-편한가계부 자동 백업을 NAS에 보관하고, 매일 그 백업으로 구글 시트(→ 폰 앱)를 갱신합니다.
+편한가계부 자동 백업을 NAS에 보관하고, 매일 그 백업으로 구글 시트(→ 폰 앱)와 **가족 자산 포털**(Vercel)을 갱신합니다.
 
 ```
 편한가계부 앱 ─(자동 백업 .mmbak)→ 구글 드라이브 MoneyManager
         └─ Cloud Sync(내려받기 전용) → NAS /volume1/backup/MoneyManager      ← 원본 백업
                  └─ 작업 스케줄러(매일) ledger_sync.py
                         ├─ 보관: MoneyManager_archive/  (일별 60개 + 매월 첫 백업 영구 보관)
-                        └─ POST → Apps Script 웹앱 → 시트 월별흐름·배당내역·계좌목록 G열 → 폰 앱
+                        ├─ POST → Apps Script 웹앱 → 시트 월별흐름·배당내역·계좌목록 G열 → 폰 앱
+                        └─ POST → 포털 /api/ledger/sync → Supabase flows·dividends (VND 계좌 포함)
 ```
+
+## 0. 포털 연결 (2026-11-28 추가)
+
+1. Vercel → family-asset-portal → Settings → Environment Variables → `LEDGER_SYNC_SECRET` 추가(긴 무작위 문자열) → Deployments → 맨 위 배포 ⋯ → **Redeploy**.
+2. NAS `ledger-sync/ledger_sync.py` 를 이 저장소 최신본으로 교체.
+3. NAS `config.json` 에 두 줄 추가: `"portal_url": "https://family-asset-portal.vercel.app"`, `"portal_secret": "(1번과 같은 값)"`.
+4. 작업 스케줄러에서 명령 끝에 ` --only=portal --force` 를 붙여 한 번 **실행** → `ledger_sync.log` 에 `포털 반영 완료` 확인 → 붙인 부분 지우기.
+- 시트와 포털은 각자 '마지막으로 반영한 백업'을 따로 기억하므로 한쪽이 실패해도 다음 실행 때 그쪽만 다시 보냅니다.
+- 시트를 그만 쓸 때는 `config.json` 에 `"sheet_enabled": false`.
+- 포털도 줄 수가 10% 넘게 줄면 반영하지 않습니다(`--force` 로 강제). 결과는 포털 '가계부·데이터 → 자동 작업 기록'에도 남습니다.
 
 - 새 백업이 없으면(같은 파일 해시) 아무것도 바꾸지 않습니다.
 - 받는 쪽(Apps Script)은 줄 수가 기존보다 10% 넘게 줄면 손상 백업으로 보고 반영하지 않습니다.
